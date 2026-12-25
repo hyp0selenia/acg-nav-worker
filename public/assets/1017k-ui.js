@@ -178,7 +178,6 @@ function glyph(name) {
     security: "M12 2 4 5v6q0 7 8 11 8-4 8-11V5z M8 12l3 3 5-6",
     apps: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
     leave: "M10 3H4v18h6M9 12h12m-5-5 5 5-5 5",
-    all: "M8 4h13v12H8z M3 8v12h13 M14 8v3m0 2v.1",
     global: "M3 3h18v18H3z M3 8h18 M10 12l5 5m0-5-5 5",
     down: "M6 9l6 6 6-6",
   };
@@ -350,7 +349,7 @@ svg { flex: none; }
 @media (max-width: 480px) { .label, .trigger > svg { display: none; } }
 @media (prefers-reduced-motion: reduce) { button, a { transition: none; } }
 `);
-const actions = ["仅退出此应用", "退出此浏览器中的全部应用", "退出所有设备"];
+const actions = ["仅退出此应用", "退出此浏览器中的全部应用"];
 class Base extends HTMLElement {
   constructor() {
     super();
@@ -565,7 +564,7 @@ class Account extends Base {
       box.append(el("hr"));
       actions.forEach((name, i) => {
         const item = btn(name, () => confirm(box, i), "warn");
-        item.prepend(glyph(["leave", "global", "all"][i]));
+        item.prepend(glyph(["leave", "global"][i]));
         box.append(item);
       });
     };
@@ -585,7 +584,7 @@ class Account extends Base {
               const { csrfToken } = await api("csrf", signal);
               if (!token(csrfToken)) throw 503;
               const data = await api(
-                ["logout", "logout-global", "logout-all"][i],
+                ["logout", "logout-global"][i],
                 signal,
                 csrfToken,
               );
@@ -626,7 +625,6 @@ class Account extends Base {
           [
             "其他应用保持登录，再次访问工作区可能自动登录。",
             "此浏览器的所有应用将退出，其他设备不受影响。",
-            "所有设备和应用将退出，需要再次验证身份。",
           ][i],
         ),
         cancel,

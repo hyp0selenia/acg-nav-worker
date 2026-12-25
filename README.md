@@ -121,7 +121,7 @@ npx wrangler deploy --dry-run
 
 ### SDK 版本
 
-服务端 `src/1017k.js` 与浏览器模块 `public/assets/1017k-ui.js` 同时取自 1017K v1 SDK，源 Git 提交为 `c5b0b4c124410a491e74092b7df86f89ab104f13`。
+服务端 `src/1017k.js` 与浏览器模块 `public/assets/1017k-ui.js` 同时取自 1017K v1 SDK，源 Git 提交为 `c4abf1990a2ea552e8184321233deb059ee02667`。
 
 ---
 ## AI
