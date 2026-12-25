@@ -1,5 +1,10 @@
-# 本地开发用的变量。复制成 .dev.vars 后填上自己的值：
-#   cp .dev.vars.example .dev.vars
-# .dev.vars 已在 .gitignore 中，不会被提交。
-ADMIN_PASSWORD=change-me
-ADMIN_USERNAME=admin
+# 本地或测试环境须使用与认证中心登记一致的 HTTPS origin。
+# 将真实值放入 .dev.vars（已被 .gitignore 忽略），不得提交。
+APP_ID=acg-nav
+APP_ORIGIN=https://nav.example.com
+AUTH_ORIGIN=https://key.example.com
+# APP_SECRET 和 TX_SECRET 分别使用独立的 32 字节随机 base64url 密钥（43 字符）。
+APP_SECRET=
+TX_SECRET=
+# 可选：需要外部脚本写入链接时设置独立的 43 字符随机密钥。
+NAV_API_TOKEN=

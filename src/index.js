@@ -1,32 +1,52 @@
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname;
+import { AuthError, create1017Key } from "./1017k.js";
 
-    // CORS 预检
+const ADMIN_ACCESS = { role: "admin", permission: "links.manage" };
+
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+
+    // 认证路由优先交给 SDK，避免落入首页。
+    if (path === "/auth" || path.startsWith("/auth/")) {
+      let response;
+      try {
+        const key = create1017Key(env);
+        response = (await key.handle(request)) || jsonResponse({ error: "Not found" }, 404);
+      } catch (error) {
+        response = authErrorResponse(error);
+      }
+      // 浏览器登录/回调错误以应用页面提示，API 保留 SDK 的 JSON 协议。
+      if (response.status >= 400 &&
+          request.headers.get("Sec-Fetch-Mode") === "navigate" &&
+          ["/auth/login", "/auth/callback"].includes(path)) {
+        return adminAuthFailure(response, request, "/admin");
+      }
+      return response;
+    }
+
     if (request.method === "OPTIONS") {
       return new Response(null, {
         headers: {
           "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, X-Nav-Token",
+          "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, X-Nav-Token, X-CSRF-Token",
           "Access-Control-Max-Age": "86400",
           "Cache-Control": "no-store",
         },
       });
     }
 
-    // 路由
     if (path === "/admin" || path.startsWith("/admin/")) {
       return handleAdmin(request, env);
     }
 
-    if (path === "/api/login") {
-      return handleLogin(request, env);
+    if (path === "/signed-out") {
+      return noStoreHtml(authPage("已退出登录", "已退出鸽子窝管理后台。", true));
     }
 
-    if (path === "/api/logout") {
-      return handleLogout(request, env);
+    // 旧的人类认证入口已停用，脚本应使用独立的 X-Nav-Token。
+    if (path === "/api/login" || path === "/api/logout") {
+      return jsonResponse({ error: "请使用 1017K 统一通行证" }, 410);
     }
 
     if (path === "/api/me") {
@@ -37,7 +57,11 @@ export default {
       return handleApiLinks(request, env);
     }
 
-    // 首页
+    // 只有公开的 UI 模块通过静态资源绑定提供服务。
+    if (path === "/assets/1017k-ui.js") {
+      return env.ASSETS ? env.ASSETS.fetch(request) : new Response(null, { status: 404 });
+    }
+
     return handleHome(request, env);
   },
 };
@@ -72,351 +96,69 @@ function kvMissingResponse() {
   );
 }
 
-/* ==================== 会话令牌 ==================== */
+/* ==================== 通行证及脚本鉴权 ==================== */
 
-const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天免登录
-const encoder = new TextEncoder();
-
-function b64urlEncode(str) {
-  return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function authErrorResponse(error) {
+  const code = error instanceof AuthError ? error.code : "unavailable";
+  return jsonResponse({ ok: false, error: { code, message: "认证请求未完成" } },
+    error instanceof AuthError ? error.status : 503);
 }
 
-function b64urlDecode(str) {
-  const s = str.replace(/-/g, "+").replace(/_/g, "/");
-  return atob(s + "=".repeat((4 - (s.length % 4)) % 4));
+function noStoreHtml(body, status = 200, sourceHeaders) {
+  const headers = new Headers(sourceHeaders);
+  headers.delete("Content-Length");
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Pragma", "no-cache");
+  return new Response(body, { status, headers });
 }
 
-function bytesToB64url(bytes) {
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return b64urlEncode(bin);
+async function handleMe(request, env) {
+  if (request.method !== "GET") return jsonResponse({ error: "Method not allowed" }, 405);
+  try {
+    const key = create1017Key(env);
+    const guard = await key.requireUser(request, ADMIN_ACCESS);
+    if (!guard.ok) return guard.response;
+    return jsonResponse({ username: guard.user.username });
+  } catch (error) {
+    return authErrorResponse(error);
+  }
 }
 
-/* ==================== 密钥派生与比较 ==================== */
-
-// 一切校验都基于 ADMIN_PASSWORD。以前这里有一个硬编码的兜底字符串，
-// 那等于公开了签名密钥：本仓库是开源的，任何人都能据此伪造合法会话令牌、
-// 完全绕过密码。所以没配密码时必须失败关闭，而不是退回默认值。
-function secretFor(env) {
-  const pw = env && env.ADMIN_PASSWORD;
-  return typeof pw === "string" && pw.length > 0 ? pw : null;
-}
-
-// 从主密钥派生用途隔离的子密钥，避免同一把密钥到处复用
-async function deriveKey(purpose, env) {
-  const root = secretFor(env);
-  if (!root) return null;
-  const material = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(root),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const mac = await crypto.subtle.sign("HMAC", material, encoder.encode("anime-nav/" + purpose + "/v1"));
-  return crypto.subtle.importKey("raw", mac, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
-}
-
-// 长度无关的定时安全比较：先各自 HMAC 成固定长度再逐字节比，
-// 这样比较耗时既不暴露内容、也不暴露长度。
-// 注意两侧必须签同一段明文（HMAC 的密钥已经起到了域隔离作用）。
-async function safeEqual(a, b, env) {
-  const key = await deriveKey("compare", env);
-  if (!key) return false;
-  const [ha, hb] = await Promise.all([
-    crypto.subtle.sign("HMAC", key, encoder.encode(String(a))),
-    crypto.subtle.sign("HMAC", key, encoder.encode(String(b))),
-  ]);
-  const va = new Uint8Array(ha);
-  const vb = new Uint8Array(hb);
+// 独立的机器密钥只用于写入链接 API。不签发会话，不接受旧 Cookie 或密码。
+async function validApiToken(request, env) {
+  const token = request.headers.get("X-Nav-Token");
+  const expected = env.NAV_API_TOKEN;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(expected || "") ||
+      !/^[A-Za-z0-9_-]{43}$/.test(token || "")) return false;
+  const encoder = new TextEncoder();
+  const [a, b] = await Promise.all([token, expected].map(async (value) =>
+    new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)))
+  ));
   let diff = 0;
-  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
 }
 
-// 未配置 ADMIN_PASSWORD 时的统一响应，不泄露任何校验细节
-function noPasswordResponse() {
-  return jsonResponse(
-    {
-      error: "未配置管理密码",
-      hint: "请在 Cloudflare Dashboard → 该 Worker → Settings → 变量和密钥 中添加 Secret：名称 ADMIN_PASSWORD，值为你的密码。",
-    },
-    500
-  );
-}
-
-/* ==================== 会话令牌 ==================== */
-
-// 令牌 = 会话代数 + 过期时间 + 用户名的 HMAC 签名。
-// 注意：签名与令牌都经过 base64url 编码，里面不可能再出现分隔符 "|"，因此
-// 不能用 indexOf("|") 去编码后的字符串里找分隔符（踩过这个坑）。
-async function signSession(gen, exp, user, env) {
-  const key = await deriveKey("session", env);
-  if (!key) return null;
-  const mac = await crypto.subtle.sign("HMAC", key, encoder.encode("v4|" + gen + "|" + exp + "|" + user));
-  const sig = bytesToB64url(new Uint8Array(mac));
-  return { sig: sig, token: b64urlEncode(gen + "|" + exp + "|" + sig) };
-}
-
-/* ---------- 会话代数（让「退出登录」真正生效） ---------- */
-
-// 纯 HMAC 令牌是无状态的：删掉浏览器 Cookie 并不能让令牌本身失效，
-// 谁把 Cookie 复制走，在有效期内照样能用 —— 「退出登录」形同虚设。
-//
-// 解法是给会话编号：每次登录或退出都把代数 +1，令牌里带着签发时的代数，
-// 代数对不上就作废。用计数器而不是时间戳，是因为时间戳会撞在同一毫秒上
-// （退出后紧接着登录就会把自己刚发的令牌判死）。
-const GEN_KEY = "session:gen";
-
-async function readGen(env) {
-  const ns = kv(env);
-  if (!ns) return 0;
-  try {
-    return Number(await ns.get(GEN_KEY)) || 0;
-  } catch (err) {
-    return 0;
+async function authorizeWrite(request, env) {
+  // 显式机器凭据不依赖用户会话，且错误密钥不能回退为浏览器会话。
+  if (request.headers.has("X-Nav-Token")) {
+    return (await validApiToken(request, env))
+      ? null
+      : jsonResponse({ error: "API 密钥无效" }, 401);
   }
-}
-
-// 读-改-写由 KV 承担不了原子性，所以这里用「只许前进」的写法收尾：
-// 并发时可能多加几次，最坏结果是刚登录的人要重新登录一次，不会放行旧会话。
-async function bumpGen(env) {
-  const ns = kv(env);
-  if (!ns) return 0;
   try {
-    const next = (await readGen(env)) + 1;
-    await ns.put(GEN_KEY, String(next));
-    return next;
-  } catch (err) {
-    return 0;
-  }
-}
-
-async function verifySession(token, env) {
-  if (typeof token !== "string" || !token) return null;
-  let gen, exp, sig;
-  try {
-    const bits = b64urlDecode(token).split("|");
-    if (bits.length !== 3) return null;
-    gen = bits[0];
-    exp = bits[1];
-    sig = bits[2];
-  } catch (err) {
+    const key = create1017Key(env);
+    const guard = await key.requireUser(request, ADMIN_ACCESS);
+    if (!guard.ok) return guard.response;
+    if (!(await key.verifyCsrf(request))) {
+      return key.errorResponse(new AuthError("forbidden"));
+    }
     return null;
+  } catch (error) {
+    return authErrorResponse(error);
   }
-  if (!/^\d+$/.test(gen) || !/^\d+$/.test(exp)) return null;
-  if (Number(exp) < Date.now()) return null;
-  // 令牌里写入签发时的用户名，校验时必须回代，否则改了 ADMIN_USERNAME 后
-  // 旧令牌依然能用（等于换账号换不掉旧会话）。
-  const user = env.ADMIN_USERNAME || "admin";
-  const expected = await signSession(gen, exp, user, env);
-  if (!expected) return null;
-  if (!(await safeEqual(sig, expected.sig, env))) return null;
-  // 代数必须与当前一致：退出登录或改密码后，旧令牌立即失效
-  const currentGen = await readGen(env);
-  if (Number(gen) !== currentGen) return null;
-  return { user: user, gen: currentGen };
-}
-
-// 从 Cookie 或 X-Nav-Token 头取会话令牌。
-//
-// 这里刻意不支持 HTTP Basic：浏览器会把 Basic 凭据缓存起来并自动重发，
-// 导致「退出登录退不掉、换账号也登不进去」——服务端永远收到旧凭据。
-// 用自定义头就不会触发浏览器的凭据缓存。
-function sessionTokenOf(request) {
-  const header = request.headers.get("X-Nav-Token");
-  if (header) return header.trim();
-  const cookie = request.headers.get("Cookie") || "";
-  const m = /(?:^|;\s*)nav_session=([^;]+)/.exec(cookie);
-  return m ? decodeURIComponent(m[1]) : "";
-}
-
-async function checkAuth(request, env) {
-  return (await verifySession(sessionTokenOf(request), env)) !== null;
-}
-
-// 已验证的会话，顺手做滑动续期：
-// 打开管理页与每次写操作都会刷新有效期，所以经常使用的人不会被登出；
-// 长期不来的会话仍会在 30 天后过期。
-async function requireSession(request, env) {
-  const session = await verifySession(sessionTokenOf(request), env);
-  if (!session) return null;
-  if (!wantsRenewal(request)) return { user: session.user, token: null };
-  // 续期沿用同一个代数，否则每次续期都换号，等于把自己作废
-  const fresh = await signSession(session.gen, String(Date.now() + TOKEN_TTL_MS), session.user, env);
-  return { user: session.user, token: fresh ? fresh.token : null };
-}
-
-function wantsRenewal(request) {
-  // 只对页面和写操作续期，静态或读取请求不必每次写 Cookie
-  if (request.method !== "GET") return true;
-  return new URL(request.url).pathname.startsWith("/admin");
-}
-
-function sessionCookie(token, request) {
-  // 仅在 HTTPS 下加 Secure，方便 wrangler dev 本地调试
-  const secure = new URL(request.url).protocol === "https:" ? " Secure;" : "";
-  return (
-    "nav_session=" +
-    encodeURIComponent(token) +
-    "; Path=/; HttpOnly;" +
-    secure +
-    " SameSite=Strict; Max-Age=" +
-    Math.floor(TOKEN_TTL_MS / 1000)
-  );
-}
-
-function clearSessionCookie() {
-  // 清 Cookie 时必须与下发时的属性一致，否则部分浏览器不会覆盖
-  return "nav_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
-}
-
-function withHeaders(response, extra) {
-  if (!extra || Object.keys(extra).length === 0) return response;
-  const merged = new Headers(response.headers);
-  for (const k of Object.keys(extra)) merged.set(k, extra[k]);
-  return new Response(response.body, { status: response.status, headers: merged });
-}
-
-function noStoreHtml(body, status = 200, extraHeaders) {
-  return new Response(body, {
-    status: status,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store, no-cache, must-revalidate",
-      Pragma: "no-cache",
-      ...(extraHeaders || {}),
-    },
-  });
-}
-
-/* ==================== 登录限流 ==================== */
-
-const WINDOW_MS = 15 * 60 * 1000;
-const MAX_FAILURES = 10;
-
-// 存 KV 而不是内存：Memory 里的计数只在单个 isolate 生效，攻击者换一个
-// 边缘节点就绕过了。滚动窗口：每次失败都刷新过期时间，所以持续爆破会一直
-// 被挡，停手 15 分钟后自动放行。
-async function throttleState(env, ip, now) {
-  const ns = kv(env);
-  if (!ns || !ip) return { blocked: false, record: null, retryAfter: 0 };
-  const key = "loginfail:" + ip;
-  let count = 0;
-  try {
-    count = Number(await ns.get(key)) || 0;
-  } catch (err) {
-    // 读不到就不阻断正常登录
-    return { blocked: false, record: null, retryAfter: 0 };
-  }
-  if (count >= MAX_FAILURES) {
-    return { blocked: true, record: null, retryAfter: Math.ceil(WINDOW_MS / 1000) };
-  }
-  // 注意：这里必须给出 record，否则计数器永远不会增长（曾经就是这个 bug）
-  return { blocked: false, record: { key: key, count: count + 1 }, retryAfter: 0 };
-}
-
-async function recordFailure(state, env) {
-  const ns = kv(env);
-  if (!ns || !state.record) return;
-  try {
-    await ns.put(state.record.key, String(state.record.count), {
-      expirationTtl: Math.ceil(WINDOW_MS / 1000),
-    });
-  } catch (err) {
-    // 限流记录失败不应阻断正常登录流程
-  }
-}
-
-/* ==================== 登录 / 登出 ==================== */
-
-async function handleLogin(request, env) {
-  if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
-
-  // 没配 ADMIN_PASSWORD 时直接失败关闭，绝不退回默认密码
-  if (!secretFor(env)) return noPasswordResponse();
-
-  let body;
-  try {
-    body = await request.json();
-  } catch (err) {
-    return jsonResponse({ error: "请求格式错误" }, 400);
-  }
-
-  // 注意：这里不能给用户名加任何默认值。否则用户填错用户名也会被
-  // 「补」成正确值，等于用户名形同虚设。
-  const username = String((body && body.username) || "");
-  const password = String((body && body.password) || "");
-
-  const ip = request.headers.get("CF-Connecting-IP") || "";
-  const now = Date.now();
-  const state = await throttleState(env, ip, now);
-  if (state.blocked) {
-    return new Response(
-      JSON.stringify({ error: "尝试次数过多，请 " + Math.ceil(state.retryAfter / 60) + " 分钟后再试" }),
-      {
-        status: 429,
-        headers: {
-          "Content-Type": "application/json",
-          "Retry-After": String(state.retryAfter),
-          "Cache-Control": "no-store",
-        },
-      }
-    );
-  }
-
-  const okUser = await safeEqual(username, env.ADMIN_USERNAME || "admin", env);
-  const okPass = await safeEqual(password, secretFor(env), env);
-  if (!okUser || !okPass) {
-    await recordFailure(state, env);
-    // 不区分「用户名错」和「密码错」，避免暴露账号是否存在
-    return jsonResponse({ error: "用户名或密码错误" }, 401);
-  }
-
-  // 每次登录都换一个会话代数：重新登录会立刻作废之前所有旧会话
-  const gen = await bumpGen(env);
-  const session = await signSession(String(gen), String(Date.now() + TOKEN_TTL_MS), username, env);
-  if (!session) return noPasswordResponse();
-  return new Response(JSON.stringify({ success: true, username: username }), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json",
-      "Set-Cookie": sessionCookie(session.token, request),
-      "Cache-Control": "no-store",
-    },
-  });
-}
-
-async function handleLogout(request, env) {
-  // 只要带着会话就推进代数，服务端立即作废这条令牌；
-  // 匿名请求不写 KV，免得被人刷。
-  if (sessionTokenOf(request)) {
-    await bumpGen(env);
-  }
-  const headers = {
-    "Content-Type": "application/json",
-    "Set-Cookie": clearSessionCookie(),
-    "Cache-Control": "no-store",
-  };
-  // 顺手清掉浏览器可能缓存的 Basic 凭据（老版本用过 Basic，缓存会一直粘着）
-  try {
-    if (new URL(request.url).protocol === "https:") headers["Clear-Site-Data"] = '"cache", "storage"';
-  } catch (err) {
-    // 忽略
-  }
-  return new Response(JSON.stringify({ success: true }), { status: 200, headers });
-}
-
-// 给前端确认「当前到底是谁」，也用于滑动续期
-async function handleMe(request, env) {
-  const session = await requireSession(request, env);
-  if (!session) return jsonResponse({ error: "未登录" }, 401);
-  const headers = {};
-  if (session.token) headers["Set-Cookie"] = sessionCookie(session.token, request);
-  return new Response(JSON.stringify({ username: session.user }), {
-    status: 200,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers },
-  });
 }
 
 /* ==================== 工具函数 ==================== */
@@ -484,18 +226,26 @@ async function handleApiLinks(request, env) {
     return jsonResponse(links || []);
   }
 
-  // 写操作需要鉴权（成功时顺手滑动续期）
-  const session = await requireSession(request, env);
-  if (!session) {
-    return jsonResponse({ error: "登录已过期，请重新登录管理后台" }, 401);
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
+    return jsonResponse({ error: "Method not allowed" }, 405);
   }
-  const renewHeaders = session.token ? { "Set-Cookie": sessionCookie(session.token, request) } : {};
+
+  // 人类写入必须验证应用角色、权限及同源 CSRF，机器写入验证独立密钥。
+  const denied = await authorizeWrite(request, env);
+  if (denied) return denied;
+
+  if (request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    return jsonResponse({ error: "请求格式错误" }, 400);
+  }
 
   if (request.method === "POST") {
     let body;
     try {
       body = await request.json();
     } catch (err) {
+      return jsonResponse({ error: "请求格式错误" }, 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
       return jsonResponse({ error: "请求格式错误" }, 400);
     }
 
@@ -510,7 +260,7 @@ async function handleApiLinks(request, env) {
     };
     links.push(newLink);
     await saveLinks(env, links);
-    return withHeaders(jsonResponse(newLink, 201), renewHeaders);
+    return jsonResponse(newLink, 201);
   }
 
   // 排序：只接收「id 顺序」数组，不重新上传链接内容
@@ -521,10 +271,13 @@ async function handleApiLinks(request, env) {
     } catch (err) {
       return jsonResponse({ error: "请求格式错误" }, 400);
     }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResponse({ error: "请求格式错误" }, 400);
+    }
 
     const order = body && body.order;
     if (!Array.isArray(order)) {
-      return withHeaders(jsonResponse({ error: "order 必须是 id 数组" }, 400), renewHeaders);
+      return jsonResponse({ error: "order 必须是 id 数组" }, 400);
     }
 
     const links = await getLinks(env);
@@ -532,25 +285,19 @@ async function handleApiLinks(request, env) {
 
     // 必须与现有链接一一对应，否则宁可拒绝也不要把链接搞丢
     if (order.length !== links.length || new Set(order).size !== order.length) {
-      return withHeaders(
-        jsonResponse({ error: "排序数据与当前链接不一致，请刷新页面后重试" }, 409),
-        renewHeaders
-      );
+      return jsonResponse({ error: "排序数据与当前链接不一致，请刷新页面后重试" }, 409);
     }
     const reordered = [];
     for (const id of order) {
       const l = byId.get(id);
       if (!l) {
-        return withHeaders(
-          jsonResponse({ error: "排序数据与当前链接不一致，请刷新页面后重试" }, 409),
-          renewHeaders
-        );
+        return jsonResponse({ error: "排序数据与当前链接不一致，请刷新页面后重试" }, 409);
       }
       reordered.push(l);
     }
 
     await saveLinks(env, reordered);
-    return withHeaders(jsonResponse({ success: true, order: order }), renewHeaders);
+    return jsonResponse({ success: true, order: order });
   }
 
   if (request.method === "PUT") {
@@ -560,17 +307,20 @@ async function handleApiLinks(request, env) {
     } catch (err) {
       return jsonResponse({ error: "请求格式错误" }, 400);
     }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResponse({ error: "请求格式错误" }, 400);
+    }
 
     const links = await getLinks(env);
     const idx = links.findIndex((l) => l.id === body.id);
-    if (idx === -1) return withHeaders(jsonResponse({ error: "链接不存在（可能已被删除）" }, 404), renewHeaders);
+    if (idx === -1) return jsonResponse({ error: "链接不存在（可能已被删除）" }, 404);
 
     const patch = { ...body };
     delete patch.id;
     if (patch.color !== undefined) patch.color = normalizeColor(patch.color, links[idx].color);
     links[idx] = { ...links[idx], ...patch };
     await saveLinks(env, links);
-    return withHeaders(jsonResponse(links[idx]), renewHeaders);
+    return jsonResponse(links[idx]);
   }
 
   if (request.method === "DELETE") {
@@ -580,11 +330,14 @@ async function handleApiLinks(request, env) {
     } catch (err) {
       return jsonResponse({ error: "请求格式错误" }, 400);
     }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResponse({ error: "请求格式错误" }, 400);
+    }
 
     let links = await getLinks(env);
     links = links.filter((l) => l.id !== body.id);
     await saveLinks(env, links);
-    return withHeaders(jsonResponse({ success: true }), renewHeaders);
+    return jsonResponse({ success: true });
   }
 
   return jsonResponse({ error: "Method not allowed" }, 405);
@@ -839,15 +592,16 @@ main { padding-top: 30px; }
 
 /* toast */
 .toast {
-  position: fixed; left: 50%; bottom: 22px; z-index: 50;
-  transform: translate(-50%, 10px);
+  position: fixed; left: 50%; top: 22px; z-index: 50;
+  transform: translate(-50%, -10px);
   display: flex; align-items: center; gap: 8px;
   padding: 10px 16px; border-radius: 999px;
   background: linear-gradient(92deg, var(--ink), var(--ink2)); color: #fff; font-size: 13.5px;
   box-shadow: 0 12px 28px -12px rgba(167, 139, 250, .9); opacity: 0; pointer-events: none;
   transition: opacity .2s ease, transform .2s ease; max-width: min(90vw, 420px);
 }
-.toast.show { opacity: 1; transform: translate(-50%, 0); }
+.toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+.toast button { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: 18px; }
 .toast-error { background: var(--danger); }
 `;
 
@@ -1081,38 +835,62 @@ input[type="color"] {
 
 const ADMIN_JS = `
 const toastEl = document.getElementById("toast");
+const toastMessage = document.getElementById("toast-message");
 let toastTimer = null;
+function hideToast() {
+  toastEl.className = "toast";
+  clearTimeout(toastTimer);
+}
+document.getElementById("toast-close").addEventListener("click", hideToast);
 function toast(text, isError) {
-  toastEl.textContent = text;
+  toastMessage.textContent = text;
   toastEl.className = "toast show" + (isError ? " toast-error" : "");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toastEl.className = "toast"; }, 2600);
+  toastTimer = setTimeout(hideToast, 4000);
 }
 
-// 会话走 HttpOnly Cookie，前端不保存用户名或密码
-async function api(method, data, path) {
-  let res;
-  try {
-    res = await fetch(path || "/api/links", {
-      method: method,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data),
-      cache: "no-store",
-    });
-  } catch (err) {
-    throw new Error("网络错误，请重试");
-  }
+async function responseData(res) {
   if (res.status === 401) {
-    toast("登录已过期，正在跳转登录页…", true);
-    setTimeout(() => location.replace("/admin"), 900);
+    toast("登录已过期，正在跳转通行证…", true);
+    setTimeout(() => location.replace(location.pathname + location.search), 900);
     throw new Error("unauthorized");
   }
   let body = null;
   try { body = await res.json(); } catch (err) {}
   if (!res.ok) {
-    throw new Error((body && (body.error || body.hint)) || ("HTTP " + res.status));
+    const messages = {
+      403: "当前账号无权限或身份校验失败，请刷新页面",
+      429: "操作过于频繁，请稍后重试",
+      503: "认证服务暂时不可用，请稍后重试",
+    };
+    throw new Error(messages[res.status] ||
+      (typeof body?.error === "string" ? body.error : body?.error?.message) ||
+      ("HTTP " + res.status));
   }
   return body;
+}
+
+// 写操作使用当前应用会话及 SDK 生成的 CSRF 令牌。
+async function api(method, data, path) {
+  let csrf, res;
+  try {
+    csrf = await fetch("/auth/csrf", { cache: "no-store", credentials: "same-origin" });
+  } catch (err) {
+    throw new Error("网络错误，请重试");
+  }
+  const { data: { csrfToken } } = await responseData(csrf);
+  try {
+    res = await fetch(path || "/api/links", {
+      method: method,
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+      body: JSON.stringify(data),
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  } catch (err) {
+    throw new Error("网络错误，请重试");
+  }
+  return responseData(res);
 }
 
 document.querySelectorAll(".btn-save").forEach((btn) => {
@@ -1303,13 +1081,8 @@ tbody.addEventListener("dragend", () => {
 
 syncMoveButtons();
 
-document.getElementById("btn-logout").addEventListener("click", async () => {
-  try {
-    await fetch("/api/logout", { method: "POST", cache: "no-store" });
-  } catch (err) {}
-  location.replace("/admin");
-});
 `;
+
 
 // 登录浮层专用样式：沿用同一套设计变量，保持全站观感一致
 const AUTH_CSS = `
@@ -1346,123 +1119,66 @@ const AUTH_CSS = `
 .auth-foot a:hover { color: var(--ink); }
 `;
 
-const LOGIN_PAGE = `<!DOCTYPE html>
+function authPage(title, message, login = false, returnTo = "/admin", account = false) {
+  return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>登录 · ${SITE_NAME}</title>
+  <title>${escapeHtml(title)} · ${SITE_NAME}</title>
   ${FAVICON_LINK}
   <meta name="robots" content="noindex">
   <style>${APP_CSS}${AUTH_CSS}</style>
+  <script type="module" src="/assets/1017k-ui.js"></script>
 </head>
 <body>
   <div class="auth-wrap">
     <div class="auth-card">
       <div class="auth-head">
         <span class="auth-mark" aria-hidden="true">🕊</span>
-        <div>
-          <h1>登录管理后台</h1>
-          <p>${SITE_NAME}</p>
-        </div>
+        <div><h1>${escapeHtml(title)}</h1><p>${SITE_NAME}</p></div>
       </div>
-
-      <form class="auth-form" id="f" novalidate>
-        <div class="field">
-          <label for="user">用户名</label>
-          <input class="input" type="text" id="user" name="username" autocomplete="username"
-                 placeholder="用户名" spellcheck="false" autocapitalize="off" autofocus>
-        </div>
-        <div class="field">
-          <label for="pw">密码</label>
-          <input class="input" type="password" id="pw" name="password" autocomplete="current-password" placeholder="密码">
-        </div>
-        <div class="alert" id="err" role="alert"></div>
-        <button class="btn btn-primary btn-block" type="submit" id="btn">登录</button>
-      </form>
-
-      <div class="auth-foot">
-        <a href="/">← 返回首页</a>
-        <span id="tip"></span>
+      <div class="auth-form">
+        <p>${escapeHtml(message)}</p>
+        ${login ? `<key1017-login-button theme="light" return-to="${escapeHtml(returnTo)}"></key1017-login-button>` : ""}
+        ${account ? `<key1017-account theme="light" return-to="/admin"></key1017-account>` : ""}
       </div>
+      <div class="auth-foot"><a href="/">← 返回首页</a></div>
     </div>
   </div>
-
-  <script>
-    const form = document.getElementById("f");
-    const userEl = document.getElementById("user");
-    const pwEl = document.getElementById("pw");
-    const btn = document.getElementById("btn");
-    const errEl = document.getElementById("err");
-
-    function showError(text) {
-      errEl.textContent = text;
-      errEl.classList.add("show");
-    }
-    function clearError() {
-      errEl.textContent = "";
-      errEl.classList.remove("show");
-    }
-
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      clearError();
-
-      const username = userEl.value.trim();
-      const password = pwEl.value;
-      if (!username || !password) {
-        showError("请输入用户名和密码");
-        (!username ? userEl : pwEl).focus();
-        return;
-      }
-
-      btn.disabled = true;
-      btn.textContent = "登录中…";
-      try {
-        const res = await fetch("/api/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username: username, password: password }),
-          cache: "no-store",
-        });
-        if (res.ok) {
-          // 登录成功后整页跳转，确保拿到新会话而不是缓存页面
-          location.replace("/admin");
-          return;
-        }
-        let data = {};
-        try { data = await res.json(); } catch (err) {}
-        if (res.status === 401) {
-          showError("用户名或密码错误");
-          pwEl.value = "";
-          pwEl.focus();
-        } else if (res.status === 429) {
-          showError(data.error || "尝试次数过多，请稍后再试");
-        } else {
-          showError((data.error || "登录失败") + (data.hint ? "：" + data.hint : ""));
-        }
-      } catch (err) {
-        showError("网络错误，请检查连接后重试");
-      }
-      btn.disabled = false;
-      btn.textContent = "登录";
-    });
-  </script>
 </body>
 </html>`;
+}
+
+function adminAuthFailure(response, request, returnTo) {
+  if (response.status === 303) return response;
+  const url = new URL(request.url);
+  const messages = {
+    400: ["身份验证失败", "请从应用正式 HTTPS 地址访问管理后台。"],
+    401: ["登录管理后台", "请使用 1017K 统一通行证登录。"],
+    403: ["无管理权限", "请联系管理员为当前账号授予导航管理权限。"],
+    429: ["登录次数过多", "请稍后重试。"],
+    503: ["认证服务不可用", "请稍后重试或联系管理员检查认证配置。"],
+  };
+  const [title, message] = messages[response.status] || ["身份验证失败", "请稍后重试。"];
+  return noStoreHtml(
+    authPage(title, message, response.status === 401, returnTo ?? url.pathname + url.search, response.status === 403),
+    response.status,
+    response.headers
+  );
+}
 
 async function handleAdmin(request, env) {
-  const session = await requireSession(request, env);
-  if (!session) {
-    // 这里故意返回 200 而不是 401：
-    // 401 + WWW-Authenticate 会让浏览器接管响应、弹出原生 Basic 登录框而不渲染
-    // 本页面；而且浏览器的 Basic 凭据缓存会导致「退出退不掉、换账号登不进」。
-    return noStoreHtml(LOGIN_PAGE);
+  if (request.method !== "GET") return jsonResponse({ error: "Method not allowed" }, 405);
+  let guard;
+  try {
+    const key = create1017Key(env);
+    guard = await key.requireUser(request, { ...ADMIN_ACCESS, mode: "page" });
+  } catch (error) {
+    return adminAuthFailure(authErrorResponse(error), request);
   }
-  // 打开管理页即刷新有效期（滑动续期）
-  const renewHeaders = session.token ? { "Set-Cookie": sessionCookie(session.token, request) } : {};
-  const username = session.user;
+  if (!guard.ok) return adminAuthFailure(guard.response, request);
 
   const links = (await getLinks(env)) || [];
 
@@ -1512,14 +1228,14 @@ async function handleAdmin(request, env) {
   ${FAVICON_LINK}
   <meta name="robots" content="noindex">
   <style>${APP_CSS}${ADMIN_CSS}</style>
+  <script type="module" src="/assets/1017k-ui.js"></script>
 </head>
 <body>
   <div class="shell">
     <div class="topbar">
       <span class="brand"><span class="brand-dot" aria-hidden="true"></span>${escapeHtml(SITE_NAME)}</span>
       <span class="topbar-actions">
-        <span class="topbar-user">已登录 <b>${escapeHtml(username)}</b></span>
-        <button class="btn btn-ghost" type="button" id="btn-logout">退出登录</button>
+        <key1017-account theme="light" compact></key1017-account>
       </span>
     </div>
 
@@ -1584,16 +1300,10 @@ ${rows || `<tr><td class="empty-row" colspan="7">还没有链接，用下面的�
     <button class="btn btn-ghost" type="button" id="btn-order-cancel">还原</button>
     <button class="btn btn-primary" type="button" id="btn-order-save">保存顺序</button>
   </div>
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"><span id="toast-message"></span><button id="toast-close" type="button" aria-label="关闭提示">×</button></div>
   <script>${ADMIN_JS}</script>
 </body>
 </html>`;
 
-  return new Response(html, {
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store, no-cache, must-revalidate",
-      ...renewHeaders,
-    },
-  });
+  return noStoreHtml(html);
 }
