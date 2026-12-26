@@ -644,7 +644,17 @@ async function handleHome(request, env) {
   <meta name="color-scheme" content="light">
   <title>${escapeHtml(SITE_NAME)}</title>
   ${FAVICON_LINK}
-  <style>${APP_CSS}</style>
+  <style>${APP_CSS}
+    html {
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+  </style>
+  <script>
+    document.addEventListener("contextmenu", (event) => event.preventDefault());
+    document.addEventListener("copy", (event) => event.preventDefault());
+  </script>
 </head>
 <body>
   <div class="bg-deco" aria-hidden="true">
