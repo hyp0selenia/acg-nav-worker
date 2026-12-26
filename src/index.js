@@ -422,7 +422,8 @@ main { padding-top: 30px; }
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
   height: 60px; border-bottom: 1px solid var(--border);
 }
-.brand { display: inline-flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 700; }
+.brand { display: inline-flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 700; text-decoration: none; }
+.brand:hover { color: var(--ink2); }
 .brand-dot {
   width: 9px; height: 9px; border-radius: 50%;
   background: linear-gradient(135deg, var(--ink), var(--ink2));
@@ -663,7 +664,7 @@ async function handleHome(request, env) {
 
   <div class="shell">
     <div class="topbar">
-      <span class="brand"><span class="brand-dot" aria-hidden="true"></span>${escapeHtml(SITE_NAME)}</span>
+      <a class="brand" href="/"><span class="brand-dot" aria-hidden="true"></span>${escapeHtml(SITE_NAME)}</a>
       <a class="topbar-link" href="/admin">管理</a>
     </div>
 
@@ -1243,7 +1244,7 @@ async function handleAdmin(request, env) {
 <body>
   <div class="shell">
     <div class="topbar">
-      <span class="brand"><span class="brand-dot" aria-hidden="true"></span>${escapeHtml(SITE_NAME)}</span>
+      <a class="brand" href="/"><span class="brand-dot" aria-hidden="true"></span>${escapeHtml(SITE_NAME)}</a>
       <span class="topbar-actions">
         <key1017-account theme="light" compact></key1017-account>
       </span>

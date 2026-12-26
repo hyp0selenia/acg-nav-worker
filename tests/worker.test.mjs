@@ -113,7 +113,9 @@ test("public home and existing KV shape survive without auth configuration", asy
   const env = { NAV: f.env.NAV, ASSETS: f.env.ASSETS };
   const home = await f.call("/", {}, env);
   assert.equal(home.status, 200);
-  assert.match(await home.text(), /旧链接 A/);
+  const html = await home.text();
+  assert.match(html, /旧链接 A/);
+  assert.match(html, /<a class="brand" href="\/">.*鸽子窝<\/a>/);
   assert.deepEqual(await (await f.call("/api/links", {}, env)).json(), initialLinks);
   assert.equal((await f.call("/api/links", {}, {})).status, 500);
   assert.equal((await f.call("/", {}, {})).status, 200);
@@ -163,6 +165,7 @@ test("admin pages and every write require the application admin role and explici
   assert.equal(admin.status, 200);
   assert.match(admin.headers.get("cache-control"), /no-store/);
   const html = await admin.text();
+  assert.match(html, /<a class="brand" href="\/">.*鸽子窝<\/a>/);
   for (const x of ["key1017-account", "btn-save", "btn-del", "btn-add", "drag-handle", "btn-order-save", "/auth/csrf", "X-CSRF-Token"]) {
     assert.ok(html.includes(x), x);
   }
